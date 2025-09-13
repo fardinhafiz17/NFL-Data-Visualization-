@@ -1,0 +1,1689 @@
+import dash
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
+import plotly.express as px
+from scipy.stats import shapiro, kstest, normaltest
+from scipy.stats import gaussian_kde, norm
+from scipy.cluster.hierarchy import linkage, leaves_list
+from dash import dcc, html, dash_table, Input, Output, State
+import pandas as pd
+import numpy as np
+from scipy.stats import boxcox, probplot
+from scipy.stats.mstats import winsorize
+import plotly.graph_objects as go
+import scipy.stats as stats
+
+df = pd.read_csv('NFL Play by Play 2009-2016 (v3).csv', nrows=100000)
+shared_df = df.copy()
+
+external_sheets = ['https://codepen.io/chriddyp/pen/bWLwgP.css']
+my_app = dash.Dash('NFL', external_stylesheets=external_sheets, suppress_callback_exceptions=True)
+
+server = my_app.server
+
+my_app.layout = html.Div(
+    children=[
+        html.H1('NFL Dashboard', style={'textAlign': 'center'}),
+        html.Br(),
+        dcc.Tabs(
+            id='nfltabs',
+            value='loading',
+            children=[
+                dcc.Tab(label='Loading Data', value='loading'),
+                dcc.Tab(label='Data Cleaning', value='clean'),
+                dcc.Tab(label='Outlier Detection', value='outlier'),
+                dcc.Tab(label='PCA', value='pca'),
+                dcc.Tab(label='Normality Tests', value='normality'),
+                dcc.Tab(label='Data Transformation', value='transform'),
+                dcc.Tab(label='Plots: Numerical', value='numerical'),
+                dcc.Tab(label='Plots: Categorical', value='categorical'),
+                dcc.Tab(label='Statistics', value='statistics'),
+            ]
+        ),
+        html.Div(id='layout')
+    ]
+)
+
+cleaninglayout = html.Div([
+    html.H3('Data Cleaning'),
+
+    dcc.Dropdown(
+        id='dropcol',
+        options=[{'label': col, 'value': col} for col in df.columns],
+        multi=True,
+        placeholder='Select columns to drop'
+    ),
+
+    dcc.Checklist(
+        id='cleaning',
+        options=[
+            {'label': 'Drop rows with missing values', 'value': 'dropna'},
+            {'label': 'Drop duplicate rows', 'value': 'dropdup'},
+            {'label': 'Fill missing values in categorical columns with 0', 'value': 'fillcat'}
+        ],
+        value=[],
+        style={'marginTop': '10px'}
+    ),
+
+    html.Button('Apply Cleaning', id='clean', n_clicks=0, style={'marginTop': '10px'}),
+
+    html.Div(id='info', style={'marginTop': '20px'}),
+    html.Div(id='preview', style={'marginTop': '10px'})
+])
+
+@my_app.callback(
+    [Output('info', 'children'),
+     Output('preview', 'children')],
+    Input('clean', 'n_clicks'),
+    State('dropcol', 'value'),
+    State('cleaning', 'value')
+)
+def cleandata(n_clicks, dropcolumn, cleandata):
+    global shared_df
+    if n_clicks == 0:
+        raise dash.exceptions.PreventUpdate
+
+    shared_df = df.copy()
+
+    if dropcolumn:
+        shared_df.drop(columns=dropcolumn, inplace=True, errors='ignore')
+
+    if 'dropna' in cleandata:
+        shared_df.dropna(subset=['EPA', 'WPA', 'Win_Prob'], inplace=True)
+
+    if 'dropdup' in cleandata:
+        shared_df.drop_duplicates(inplace=True)
+
+    if 'fillcat' in cleandata:
+        cat_cols = shared_df.select_dtypes(include=['object', 'category']).columns
+        shared_df[cat_cols] = shared_df[cat_cols].fillna('0')
+
+    info = html.P(f"Shape after cleaning: {shared_df.shape}")
+    preview = html.Pre(shared_df.head().to_string(index=False))
+
+    return info, preview
+
+
+outlierlayout = html.Div([
+    html.H3("Outlier Detection"),
+
+    html.H5("Select a Numeric Column:"),
+    dcc.Dropdown(
+        id='column',
+        placeholder='Choose a numeric column'
+    ),
+
+    html.H5("Select Outlier Detection Method:"),
+    dcc.RadioItems(
+        id='method',
+        options=[
+            {'label': 'IQR (Interquartile Range)', 'value': 'iqr'},
+            {'label': 'Z-Score', 'value': 'zscore'}
+        ],
+        value='iqr',
+        labelStyle={'display': 'block'}
+    ),
+
+    html.Button("Detect Outliers", id='detect', n_clicks=0, style={'marginTop': '10px'}),
+
+    html.Div(id='summary', style={'marginTop': '20px'})
+])
+
+@my_app.callback(
+    Output('column', 'options'),
+    Input('nfltabs', 'value')
+)
+def outliers(tab):
+    if tab != 'outlier':
+        raise dash.exceptions.PreventUpdate
+    numeric_cols = shared_df.select_dtypes(include='number').columns
+    return [{'label': col, 'value': col} for col in numeric_cols]
+
+@my_app.callback(
+    Output('summary', 'children'),
+    Input('detect', 'n_clicks'),
+    State('column', 'value'),
+    State('method', 'value')
+)
+def outliermethod(n_clicks, column, method):
+    if n_clicks == 0 or column is None:
+        raise dash.exceptions.PreventUpdate
+
+    info = shared_df[column].dropna()
+    total = len(info)
+
+    if method == 'iqr':
+        Q1 = info.quantile(0.25)
+        Q3 = info.quantile(0.75)
+        IQR = Q3 - Q1
+        lower, upper = Q1 - 1.5 * IQR, Q3 + 1.5 * IQR
+    elif method == 'zscore':
+        mean = info.mean()
+        std = info.std()
+        lower, upper = mean - 3 * std, mean + 3 * std
+
+    outlier_count = info[(info < lower) | (info > upper)].shape[0]
+
+    return html.Div([
+        html.P(
+            f"{outlier_count} outliers detected in '{column}' using the {method.upper()} method (out of {total} rows)."),
+        html.P(f"Lower Bound: {lower:.2f}, Upper Bound: {upper:.2f}"),
+        html.P(
+            "Outliers were not removed in this study since they are important in the context of football plays."
+        "Plays that are considered outliers are an important part of the analysis and it would be counterproductive to remove them")
+    ])
+
+@my_app.callback(
+    Output('pcafeatures', 'options'),
+    Input('nfltabs', 'value')
+)
+def pcaval(tab):
+    if tab != 'pca':
+        raise dash.exceptions.PreventUpdate
+    numeric_cols = shared_df.select_dtypes(include='number').columns
+    return [{'label': col, 'value': col} for col in numeric_cols]
+
+pcalayout = html.Div([
+    html.H3("Dimensionality Reduction: PCA"),
+
+    html.H5("Select numeric columns for PCA:"),
+    dcc.Dropdown(id='pcafeatures', multi=True, placeholder="Choose columns"),
+
+    html.Button("Run PCA", id='run', n_clicks=0, style={'marginTop': '10px'}),
+
+    html.Div(id='pcavariance'),
+    dcc.Graph(id='pcavarianceplot'),
+    dcc.Graph(id='pcacorr')
+])
+
+
+@my_app.callback(
+    [Output('pcavariance', 'children'),
+     Output('pcavarianceplot', 'figure'),
+     Output('pcacorr', 'figure')],
+    Input('run', 'n_clicks'),
+    State('pcafeatures', 'value')
+)
+def dopca(n_clicks, cols):
+    if n_clicks == 0 or not cols:
+        raise dash.exceptions.PreventUpdate
+
+    X = shared_df[cols].dropna()
+    if X.shape[0] == 0:
+        return html.P("No data available after dropna()"), go.Figure(), go.Figure()
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    pca = PCA(n_components=0.95)
+    X_pca = pca.fit_transform(X_scaled)
+    df_pca = pd.DataFrame(X_pca, columns=[f"PC{i+1}" for i in range(X_pca.shape[1])])
+
+    text = f"PCA retained {X_pca.shape[1]} components to explain {sum(pca.explained_variance_ratio_):.2%} of the total variance."
+
+    explained_var = pca.explained_variance_ratio_
+    cumulative_var = np.cumsum(explained_var) * 100
+    x_vals = list(range(1, len(explained_var) + 1))
+
+    fig_variance = go.Figure()
+    fig_variance.add_trace(go.Scatter(
+        x=x_vals, y=cumulative_var,
+        mode='lines+markers',
+        name='Cumulative Variance'
+    ))
+    fig_variance.add_hline(y=95, line_dash='dash', line_color='red', annotation_text='95% Threshold')
+    fig_variance.update_layout(
+        title='Cumulative Explained Variance by PCA Components',
+        xaxis_title='Principal Component',
+        yaxis_title='Cumulative Variance (%)',
+        height=500
+    )
+
+    if X_pca.shape[1] > 1:
+        corr_matrix = np.corrcoef(X_pca.T)
+        corr_df = pd.DataFrame(corr_matrix, columns=df_pca.columns, index=df_pca.columns)
+        fig_corr = px.imshow(
+            corr_df, text_auto=".2f", aspect='auto',
+            color_continuous_scale='RdBu',
+            title='Correlation Matrix of PCA Components'
+        )
+    else:
+        fig_corr = go.Figure()
+        fig_corr.update_layout(title='Correlation Matrix requires ≥ 2 components')
+
+    return html.P(text), fig_variance, fig_corr
+
+normalitylayout = html.Div([
+    html.H3("Normality Tests"),
+    html.H5("Select a numeric column:"),
+    dcc.Dropdown(
+        id='normalitycolumn',
+        placeholder='Choose a column to test'
+    ),
+
+    html.H5("Choose test:"),
+    dcc.RadioItems(
+        id='normalitytest',
+        options=[
+            {'label': 'Shapiro-Wilk Test', 'value': 'shapiro'},
+            {'label': 'Kolmogorov-Smirnov Test', 'value': 'kstest'},
+            {'label': "D'Agostino-Pearson Test", 'value': 'dagostino'}
+        ],
+        value='shapiro',
+        labelStyle={'display': 'block'}
+    ),
+
+    html.Button("Run Test", id='runnormality', n_clicks=0, style={'marginTop': '10px'}),
+
+    html.Div(id='normalityresult', style={'marginTop': '20px'})
+])
+
+@my_app.callback(
+    Output('normalitycolumn', 'options'),
+    Input('nfltabs', 'value')
+)
+def normal(tab):
+    if tab != 'normality':
+        raise dash.exceptions.PreventUpdate
+    float_cols = shared_df.select_dtypes(include='number').columns
+    return [{'label': col, 'value': col} for col in float_cols]
+
+@my_app.callback(
+    Output('normalityresult', 'children'),
+    Input('runnormality', 'n_clicks'),
+    State('normalitycolumn', 'value'),
+    State('normalitytest', 'value')
+)
+def runnormalitytest(n_clicks, column, normtest):
+    if n_clicks == 0 or column is None:
+        raise dash.exceptions.PreventUpdate
+
+    data = shared_df[column].dropna()
+
+    if normtest == 'shapiro':
+        stat, p = shapiro(data)
+        test_name = "Shapiro-Wilk"
+    elif normtest == 'kstest':
+        stat, p = kstest(data, 'norm', args=(data.mean(), data.std()))
+        test_name = "Kolmogorov-Smirnov"
+    elif normtest == 'dagostino':
+        stat, p = normaltest(data)
+        test_name = "D’Agostino-Pearson"
+    else:
+        return html.P("Invalid test selected.")
+
+    result_text = (
+        f"{test_name} Test<br>"
+        f"Test statistic: {stat:.4f}<br>"
+        f"P-value: {p:.4f}<br>"
+        f"{'Data looks normal' if p > 0.05 else ' Data is not normal'}"
+    )
+
+    return html.Div([html.P(result_text, style={'whiteSpace': 'pre-line'})])
+
+
+transformlayout = html.Div([
+    html.H3("Data Transformation"),
+
+    html.Div([
+        html.P("Note: Many football metrics, such as Yards Gained, are naturally unbalanced or skewed."),
+        html.P("For example, most plays gain between 0–10 yards, while only a few deviate from this trend"),
+        html.P("Many sports metric cannot be transformed into a gaussian distribution just due to the nature of the feature.")
+    ]),
+
+    html.H5("Select numeric column:"),
+    dcc.Dropdown(id='transformcolumn', placeholder='Choose column'),
+
+    html.H5("Select transformation method:"),
+    dcc.RadioItems(
+        id='transformationmethod',
+        options=[
+            {'label': 'Logarithmic Scaling', 'value': 'log'},
+            {'label': 'Winsorization (5%)', 'value': 'winsor'},
+            {'label': 'Box-Cox (Positive only)', 'value': 'boxcox'}
+        ],
+        value='log',
+        labelStyle={'display': 'block'}
+    ),
+
+    html.Button("Apply Transformation", id='applytransformation', n_clicks=0, style={'marginTop': '10px'}),
+
+    html.Div(id='transforminfo', style={'marginTop': '20px'}),
+    html.Div(id='transformplot', style={'marginTop': '20px'})
+])
+
+@my_app.callback(
+    Output('transformcolumn', 'options'),
+    Input('nfltabs', 'value')
+)
+def transformation(tab):
+    if tab != 'transform':
+        raise dash.exceptions.PreventUpdate
+    float_cols = shared_df.select_dtypes(include='number').columns
+    return [{'label': col, 'value': col} for col in float_cols]
+
+@my_app.callback(
+    [Output('transforminfo', 'children'),
+     Output('transformplot', 'children')],
+    [Input('applytransformation', 'n_clicks'),
+     Input('nfltabs', 'value')],
+    [State('transformcolumn', 'value'),
+     State('transformationmethod', 'value')]
+)
+def dotransformation(n_clicks, tab, col, method):
+    if tab != 'transform' or n_clicks == 0 or col is None:
+        raise dash.exceptions.PreventUpdate
+
+    global shared_df
+    original = shared_df[col].dropna()
+
+    if method == 'log':
+        if (original <= 0).any():
+            transformed = np.log1p(original)
+            note = "Used log1p (log(x + 1)) due to non-positive values."
+        else:
+            transformed = np.log(original)
+            note = "Applied natural log."
+        suffix = "_log"
+
+    elif method == 'winsor':
+        transformed = winsorize(original, limits=[0.05, 0.05])
+        note = "Applied Winsorization (5% limits)."
+        suffix = "_winsor"
+
+    elif method == 'boxcox':
+        if (original <= 0).any():
+            return html.P(" Box-Cox requires all values to be positive."), dash.no_update
+        transformed, _ = boxcox(original)
+        note = "Applied Box-Cox Transformation."
+        suffix = "_boxcox"
+
+    else:
+        return html.P("Invalid transformation method."), dash.no_update
+
+    newcol = col + suffix
+    shared_df[newcol] = pd.Series(transformed, index=original.index)
+
+    def make_qq_plot(data, title):
+        osm, osr = probplot(data, dist="norm", fit=False)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=osm, y=osr, mode='markers', name='Q-Q Points'))
+        fig.add_trace(go.Scatter(x=osm, y=osm, mode='lines', name='Ideal Line', line=dict(dash='dash')))
+        fig.update_layout(title=title,xaxis_title='Theoretical Quantiles',yaxis_title='Ordered Values',height=400)
+        return fig
+
+    qqbefore = make_qq_plot(original, f"Q-Q Plot Before Transformation ({col})")
+    qqafter = make_qq_plot(transformed, f"Q-Q Plot After Transformation ({newcol})")
+
+    plotoutput = html.Div([
+        dcc.Graph(figure=qqbefore, style={'display': 'inline-block', 'width': '49%'}),
+        dcc.Graph(figure=qqafter, style={'display': 'inline-block', 'width': '49%'})
+    ])
+
+    preview = pd.DataFrame({
+        f"{col} (original)": original,
+        f"{newcol} (transformed)": transformed
+    }).reset_index(drop=True).head(10)
+
+    table = dash_table.DataTable(
+        data=preview.to_dict('records'),
+        columns=[{"name": i, "id": i} for i in preview.columns],
+        style_table={'overflowX': 'auto'},
+        style_cell={'textAlign': 'right', 'padding': '5px'},
+        style_header={'fontWeight': 'bold'}
+    )
+
+    return html.P(f"{note} New column created: '{newcol}'."), html.Div([plotoutput, table])
+
+column_descriptions = {
+    "ExpPts": "Expected points for current situation.",
+    "EPA": "Expected Points Added on the play.",
+    "airEPA": "EPA attributed to air yards.",
+    "yacEPA": "EPA attributed to yards after catch.",
+    "Home_WP_pre": "Home team win probability before the play.",
+    "Away_WP_pre": "Away team win probability before the play.",
+    "Home_WP_post": "Home team win probability after the play.",
+    "Away_WP_post": "Away team win probability after the play.",
+    "Win_Prob": "Win probability before the play.",
+    "WPA": "Win Probability Added from the play.",
+    "airWPA": "WPA attributed to air yards.",
+    "yacWPA": "WPA attributed to yards after catch.",
+}
+
+loadinglayout = html.Div([
+    html.H3("Dataset Summary: NFL Play-by-Play (2009–2016)"),
+
+    html.P(f"Shape: {df.shape[0]} rows × {df.shape[1]} columns"),
+
+    html.Div([
+        html.Div([
+            html.H5("Column Data Types:"),
+            html.Pre(df.dtypes.to_string())
+        ], style={'width': '48%', 'display': 'inline-block', 'verticalAlign': 'top'}),
+
+        html.Div([
+            html.H5("Missing Values Per Column:"),
+            html.Pre(df.isnull().sum().to_string())
+        ], style={'width': '48%', 'display': 'inline-block', 'marginLeft': '4%', 'verticalAlign': 'top'}),
+    ]),
+
+    html.H5("Sample Rows:"),
+    html.Pre(df.head().to_string(index=False)),
+
+    html.Hr(),
+
+    html.H3("Important Column Descriptions"),
+    html.Ul([
+        html.Li([html.B(col), f": {desc}"])
+        for col, desc in column_descriptions.items()
+    ])
+])
+
+numericallayout = html.Div([
+    html.H3("Numerical Feature Plots"),
+
+    html.H5("Select a Graph:"),
+    dcc.Dropdown(
+        id='numericalgraph',
+        options=[
+            {'label': 'Line Plot-Win Probability Over Time by Quarter', 'value': 'winprobqtr'},
+            {'label': 'Line Plot-Field Goal Success Rate by Distance', 'value': 'fgsuccess'},
+            {'label': 'Distribution Plot', 'value': 'distplot'},
+            {'label': 'Pair Plot of Variables', 'value': 'pairplot'},
+            {'label': 'Correlation Heatmap', 'value': 'corrheatmap'},
+            {'label': 'Histogram with KDE', 'value': 'histkde'},
+            {'label': 'Q–Q Plot', 'value': 'qqplot'},
+            {'label': 'KDE Plot', 'value': 'kdeplot'},
+            {'label': 'Regression Plot', 'value': 'lmplot'},
+            {'label': 'Area Plot', 'value': 'areaplot'},
+            {'label': 'Joint Plot: Yards to Go vs Variable', 'value': 'jointplot'},
+            {'label': 'KDE + Rug Plot', 'value': 'kderugplot'},
+            {'label': '3D Surface Plot', 'value': '3dplot'},
+            {'label': 'Clustered Correlation Heatmap', 'value': 'clustermap'},
+            {'label': 'Strip Plot', 'value': 'stripplot'}
+
+        ],
+        placeholder='Choose a graph to display'
+    ),
+
+    html.Div(id='numericalgraphlayout', style={'marginTop': '20px'})
+])
+
+
+@my_app.callback(
+    Output('numericalgraphlayout', 'children'),
+    Input('numericalgraph', 'value')
+)
+def lineprob(graph_choice):
+    if graph_choice == 'winprobqtr':
+        year_options = sorted(shared_df['Season'].dropna().unique())
+        options = [{'label': 'Average of All Seasons', 'value': 'avg'}] + \
+                  [{'label': str(year), 'value': str(year)} for year in year_options]
+
+        return html.Div([
+            html.H5("Select Season or Average:"),
+            dcc.RadioItems(
+                id='winprobselection',
+                options=options,
+                value='avg',
+                labelStyle={'display': 'block'}
+            ),
+            dcc.Graph(id='winprobgraph', style={'marginTop': '20px'})
+        ])
+
+    elif graph_choice == 'fgsuccess':
+        teams = sorted(shared_df['posteam'].dropna().unique())
+        fg_options = [{'label': 'Average Across All Teams', 'value': 'avg'}] + \
+                     [{'label': team, 'value': team} for team in teams]
+
+        return html.Div([
+            html.H5("Select Team or Average:"),
+            dcc.RadioItems(
+                id='fgselection',
+                options=fg_options,
+                value='avg',
+                labelStyle={'display': 'block'}
+            ),
+            dcc.Graph(id='fggraph', style={'marginTop': '20px'})
+        ])
+
+    elif graph_choice == 'distplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select a Numeric Variable to Plot:"),
+            dcc.Dropdown(
+                id='distplotvariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                placeholder='Choose a column'
+            ),
+            dcc.Graph(id='distplotgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'pairplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select 2 or More Numeric Variables:"),
+            dcc.Dropdown(
+                id='pairplotvariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                multi=True,
+                placeholder='Choose numeric columns'
+            ),
+            dcc.Graph(id='pairplotgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'corrheatmap':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select 2 or More Numeric Features for Correlation:"),
+            dcc.Dropdown(
+                id='corrvariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value=['Yards.Gained', 'EPA', 'Win_Prob'],
+                multi=True,
+                placeholder='Choose columns'
+            ),
+            dcc.Graph(id='corrheatmapgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'histkde':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Histogram with KDE: Select a Numeric Variable"),
+            dcc.Dropdown(
+                id='histkdevariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value='ExpPts',
+                placeholder='Choose a column'
+            ),
+            dcc.Graph(id='histkdegraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'qqplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select a Numeric Variable for Q–Q Plot:"),
+            dcc.Dropdown(
+                id='qqplotvariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value='EPA',
+                placeholder='Choose a numeric column'
+            ),
+            dcc.Graph(id='qqplotgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'kdeplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select a Numeric Variable for KDE Plot:"),
+            dcc.Dropdown(
+                id='kdeplotvariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value='WPA',
+                placeholder='Choose a numeric column'
+            ),
+            dcc.Graph(id='kdeplotgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'lmplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select X and Y Variables for Regression Plot:"),
+            html.Div([
+                html.Label("X-axis:"),
+                dcc.Dropdown(
+                    id='xvariable',
+                    options=[{'label': col, 'value': col} for col in numericcolumns],
+                    value='Yards.Gained',
+                    placeholder='Select X variable'
+                ),
+            ], style={'marginBottom': '10px'}),
+            html.Div([
+                html.Label("Y-axis:"),
+                dcc.Dropdown(
+                    id='yvariable',
+                    options=[{'label': col, 'value': col} for col in numericcolumns],
+                    value='EPA',
+                    placeholder='Select Y variable'
+                ),
+            ]),
+            dcc.Graph(id='lmplotgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'areaplot':
+        seasonoptions = sorted(shared_df['Season'].dropna().unique())
+        options = [{'label': 'Average of All Seasons', 'value': 'avg'}] + \
+                  [{'label': str(year), 'value': str(year)} for year in seasonoptions]
+
+        return html.Div([
+            html.H5("Select Season or Average:"),
+            dcc.RadioItems(
+                id='areaplotseason',
+                options=options,
+                value='avg',
+                labelStyle={'display': 'block'}
+            ),
+            dcc.Graph(id='areaplotgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'jointplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns.drop('ydstogo', errors='ignore')
+        return html.Div([
+            html.H5("Select Dependent Variable (Y-Axis):"),
+            dcc.Dropdown(
+                id='jointplotvariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value='EPA',
+                placeholder='Choose a numeric column'
+            ),
+            dcc.Graph(id='jointplotgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'kderugplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select a Play Type:"),
+            dcc.RadioItems(
+                id='kderugplaytype',
+                options=[{'label': 'Pass', 'value': 'Pass'},
+                         {'label': 'Run', 'value': 'Run'}],
+                value='Pass',
+                labelStyle={'display': 'inline-block', 'marginRight': '20px'}
+            ),
+            html.Br(),
+            html.H5("Select a Variable for KDE + Rug Plot:"),
+            dcc.Dropdown(
+                id='kderugvariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value='EPA',
+                placeholder='Choose a numeric column'
+            ),
+            dcc.Graph(id='kderuggraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == '3dplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select a Dependent Variable:"),
+            dcc.Dropdown(
+                id='3dvariable',
+                options=[{'label': var, 'value': var} for var in numericcolumns],
+                value='EPA',
+                placeholder='Choose a variable'
+            ),
+            dcc.Graph(id='3dgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'clustermap':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select 2 or More Numeric Features to Cluster:"),
+            dcc.Dropdown(
+                id='clustermapvariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value=['EPA', 'WPA', 'Win_Prob'],
+                multi=True,
+                placeholder='Choose numeric variables'
+            ),
+            dcc.Graph(id='clustermapgraph', style={'marginTop': '20px'})
+        ])
+    elif graph_choice == 'stripplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        categoricalcolumns = shared_df.select_dtypes(exclude='number').columns
+        all_columns = sorted(set(numericcolumns).union(categoricalcolumns))
+    return html.Div([
+            html.H5("Select X Variable:"),
+            dcc.Dropdown(
+                id='stripplotx',
+                options=[{'label': col, 'value': col} for col in all_columns],
+                value='GoalToGo',
+                placeholder='Choose a categorical column'
+            ),
+            html.H5("Select Y Variable:"),
+            dcc.Dropdown(
+                id='stripploty',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value='WPA',
+                placeholder='Choose a numeric column'
+            ),
+            dcc.Graph(id='stripplotgraph', style={'marginTop': '20px'})
+        ])
+
+@my_app.callback(
+    Output('winprobgraph', 'figure'),
+    Input('winprobselection', 'value')
+)
+def winprobgraphing(selection):
+    filtered = shared_df[['TimeSecs', 'Win_Prob', 'qtr', 'Season']].dropna()
+    filtered['qtr'] = filtered['qtr'].astype(str)
+
+    if selection == 'avg':
+        plot = filtered.groupby(['TimeSecs', 'qtr'])['Win_Prob'].mean().reset_index()
+        title = 'Average Win Probability Over Time by Quarter (All Seasons)'
+    else:
+        selected_year = int(selection)
+        year = filtered[filtered['Season'] == selected_year]
+        plot = year.groupby(['TimeSecs', 'qtr'])['Win_Prob'].mean().reset_index()
+        title = f'Average Win Probability Over Time by Quarter ({selected_year})'
+
+    fig = px.line(plot, x='TimeSecs', y='Win_Prob', color='qtr', title=title)
+    fig.update_xaxes(autorange='reversed')
+    fig.update_layout(xaxis_title='Time Remaining (secs)', yaxis_title='Win Probability')
+    return fig
+
+
+
+@my_app.callback(
+    Output('fggraph', 'figure'),
+    Input('fgselection', 'value')
+)
+def fggraphing(selection):
+    fg = shared_df[shared_df['PlayType'] == 'Field Goal'].copy()
+    fg = fg.dropna(subset=['FieldGoalResult', 'FieldGoalDistance'])
+
+    bins = [0, 30, 35, 40, 45, 50, 55, 60, float('inf')]
+    labels = ['<30', '30-34', '35-39', '40-44', '45-49', '50-54', '55-59', '60+']
+    fg['DistanceBin'] = pd.cut(fg['FieldGoalDistance'], bins=bins, labels=labels)
+
+    if selection != 'avg':
+        fg = fg[fg['posteam'] == selection]
+
+    fg_stats = fg.groupby('DistanceBin').agg(
+        Attempts=('FieldGoalResult', 'count'),
+        Made=('FieldGoalResult', lambda x: (x == 'Good').sum())
+    ).reset_index()
+    fg_stats['SuccessRate'] = fg_stats['Made'] / fg_stats['Attempts']
+
+    title = 'Field Goal Success Rate by Distance (All Teams)' if selection == 'avg' \
+            else f'Field Goal Success Rate by Distance ({selection})'
+
+    fig = px.line(
+        fg_stats,
+        x='DistanceBin',
+        y='SuccessRate',
+        markers=True,
+        title=title
+    )
+    fig.update_layout(
+        yaxis=dict(range=[0, 1]),
+        xaxis_title='Distance Bin',
+        yaxis_title='Success Rate'
+    )
+    return fig
+
+@my_app.callback(
+    Output('distplotgraph', 'figure'),
+    Input('distplotvariable', 'value')
+)
+def distplotgraphing(vari):
+    data = shared_df[vari].dropna()
+
+    fig = px.histogram(data, x=vari, nbins=40, marginal='rug', opacity=0.75, histnorm=None)
+    fig.update_layout(
+        title=f'Distribution of {vari}',
+        xaxis_title=vari,
+        yaxis_title='Frequency'
+    )
+
+    kde_x = np.linspace(data.min(), data.max(), 500)
+    kde_y = stats.gaussian_kde(data)(kde_x)
+    fig.add_scatter(x=kde_x, y=kde_y * len(data) * (data.max() - data.min()) / 40,mode='lines', name='KDE', line=dict(color='red'))
+
+    return fig
+
+@my_app.callback(
+    Output('pairplotgraph', 'figure'),
+    Input('pairplotvariable', 'value')
+)
+def pairplotgraphing(vari):
+    pair = shared_df[vari].dropna()
+    fig = px.scatter_matrix(
+        pair,
+        dimensions=vari,
+        title="Pair Plot of Selected Numeric Variables",
+        height=800
+    )
+    fig.update_layout(autosize=True)
+    return fig
+
+@my_app.callback(
+    Output('corrheatmapgraph', 'figure'),
+    Input('corrvariable', 'value')
+)
+def heatmapgraphing(vari):
+
+    corr = shared_df[vari].dropna(how='any')
+    corr_matrix = corr.corr().round(2)
+
+    fig = px.imshow(
+        corr_matrix,
+        text_auto=True,
+        color_continuous_scale='RdBu_r',
+        title='Correlation Heatmap',
+        aspect='auto',
+        labels=dict(color='Correlation Coefficient')
+    )
+    fig.update_layout(margin=dict(l=40, r=40, t=60, b=40))
+    return fig
+
+@my_app.callback(
+    Output('histkdegraph', 'figure'),
+    Input('histkdevariable', 'value')
+)
+def histkdegraphing(vari):
+
+    data = shared_df[vari].dropna()
+
+    fig = px.histogram(data, x=vari, nbins=50, opacity=0.7,
+                       title=f'Distribution of {vari}',
+                       labels={vari: vari})
+
+    kde_x = np.linspace(data.min(), data.max(), 500)
+    kde_y = gaussian_kde(data)(kde_x)
+
+    scale_factor = len(data) * (data.max() - data.min()) / 50
+    kde_y_scaled = kde_y * scale_factor
+
+    fig.add_scatter(x=kde_x, y=kde_y_scaled, mode='lines', name='KDE', line=dict(color='red'))
+
+    fig.update_layout(
+        xaxis_title=vari,
+        yaxis_title='Frequency',
+        margin=dict(l=40, r=40, t=60, b=40)
+    )
+    return fig
+
+@my_app.callback(
+    Output('qqplotgraph', 'figure'),
+    Input('qqplotvariable', 'value')
+)
+def qqplotgraphing(vari):
+
+    data = shared_df[vari].dropna().sort_values()
+    n = len(data)
+
+    theoretical_q = norm.ppf(np.linspace(0.01, 0.99, n))
+    actual_q = np.sort(data.values)
+
+    slope, intercept = np.polyfit(theoretical_q, actual_q, 1)
+    fit_line = slope * theoretical_q + intercept
+
+    fig = px.scatter(
+        x=theoretical_q,
+        y=actual_q,
+        labels={'x': 'Theoretical Quantiles', 'y': f'{vari} Quantiles'},
+        title=f'Q–Q Plot of {vari}'
+    )
+    fig.add_scatter(
+        x=theoretical_q,
+        y=fit_line,
+        mode='lines',
+        name='Line of Fit',
+        line=dict(color='red', dash='dash')
+    )
+    fig.update_layout(height=600, width=600)
+    return fig
+
+@my_app.callback(
+    Output('kdeplotgraph', 'figure'),
+    Input('kdeplotvariable', 'value')
+)
+def kdeplotgraphing(vari):
+
+    data = shared_df[vari].dropna()
+
+    kde = gaussian_kde(data)
+    x_vals = np.linspace(data.min(), data.max(), 500)
+    y_vals = kde(x_vals)
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=x_vals,
+        y=y_vals,
+        mode='lines',
+        fill='tozeroy',
+        name=vari,
+        line=dict(color='teal')
+    ))
+
+    fig.update_layout(
+        title=f'KDE Plot of {vari}',
+        xaxis_title=vari,
+        yaxis_title='Density',
+        height=500
+    )
+    return fig
+
+@my_app.callback(
+    Output('lmplotgraph', 'figure'),
+    [Input('xvariable', 'value'),
+     Input('yvariable', 'value')]
+)
+def lmplotgraphing(x_var, y_var):
+    if not x_var or not y_var:
+        return px.scatter(title="Select both X and Y variables.")
+
+    lmplot = shared_df[[x_var, y_var]].dropna()
+    if lmplot.shape[0] < 2:
+        return px.scatter(title="Not enough data to plot.")
+
+    import numpy as np
+    slope, intercept = np.polyfit(lmplot[x_var], lmplot[y_var], 1)
+    line_x = np.linspace(lmplot[x_var].min(), lmplot[x_var].max(), 100)
+    line_y = slope * line_x + intercept
+
+    import plotly.graph_objects as go
+    fig = go.Figure()
+
+    fig.add_trace(go.Scatter(
+        x=lmplot[x_var],
+        y=lmplot[y_var],
+        mode='markers',
+        name='Data',
+        marker=dict(color='rgba(100, 100, 255, 0.5)')
+    ))
+
+    fig.add_trace(go.Scatter(
+        x=line_x,
+        y=line_y,
+        mode='lines',
+        name='Regression Line',
+        line=dict(color='red', width=2)
+    ))
+
+    fig.update_layout(
+        title=f'Regression Plot: {y_var} vs {x_var}',
+        xaxis_title=x_var,
+        yaxis_title=y_var,
+        height=500
+    )
+    return fig
+
+@my_app.callback(
+    Output('areaplotgraph', 'figure'),
+    Input('areaplotseason', 'value')
+)
+def areaplotgraphing(selection):
+    score = shared_df[['TimeSecs', 'ScoreDiff', 'Season']].dropna()
+    score['AbsScoreDiff'] = score['ScoreDiff'].abs()
+    score = score[score['TimeSecs'].between(0, 3600)]
+
+    score['TimeBin'] = pd.cut(score['TimeSecs'], bins=np.arange(0, 3601, 30))
+
+    if selection != 'avg':
+        score = score[score['Season'] == int(selection)]
+
+    avgdiff = score.groupby('TimeBin')['AbsScoreDiff'].mean().reset_index()
+    avgdiff['MidPoint'] = avgdiff['TimeBin'].apply(lambda x: x.mid)
+
+    fig = go.Figure()
+
+    fig.add_trace(go.Scatter(
+        x=avgdiff['MidPoint'],
+        y=avgdiff['AbsScoreDiff'],
+        fill='tozeroy',
+        mode='lines',
+        line=dict(color='steelblue'),
+        name='Average Abs Score Diff'
+    ))
+
+    title = "Avg Score Differential Over Time (All Seasons)" if selection == 'avg' \
+        else f"Avg Score Differential Over Time (Season {selection})"
+
+    fig.update_layout(
+        title=title,
+        xaxis_title="Seconds Remaining",
+        yaxis_title="Average Absolute Score Differential",
+        xaxis=dict(autorange='reversed'),
+        height=500
+    )
+    return fig
+
+@my_app.callback(
+    Output('jointplotgraph', 'figure'),
+    Input('jointplotvariable', 'value')
+)
+def jointplotgraphing(y_var):
+
+    joint = shared_df[['ydstogo', y_var]].dropna()
+    joint = joint[joint['ydstogo'] <= 30]
+
+    fig = px.scatter(
+        joint,
+        x='ydstogo',
+        y=y_var,
+        title=f'Joint Distribution: {y_var} vs Yards to Go',
+        marginal_x='histogram',
+        marginal_y='histogram',
+        opacity=0.5,
+        color_discrete_sequence=['darkblue']
+    )
+
+    fig.update_layout(
+        height=600,
+        xaxis_title='Yards to Go',
+        yaxis_title=y_var
+    )
+    return fig
+
+@my_app.callback(
+    Output('kderuggraph', 'figure'),
+    [Input('kderugvariable', 'value'),
+     Input('kderugplaytype', 'value')]
+)
+def kderugplotgraphing(vari, playtype):
+
+    kderug = shared_df[(shared_df['PlayType'] == playtype) & (shared_df[vari].notna())]
+    data = kderug[vari]
+
+    kde = gaussian_kde(data)
+    x_vals = np.linspace(data.min(), data.max(), 500)
+    y_vals = kde(x_vals)
+
+    fig = go.Figure()
+
+    fig.add_trace(go.Scatter(
+        x=x_vals,
+        y=y_vals,
+        mode='lines',
+        name='KDE',
+        fill='tozeroy',
+        line=dict(color='teal'),
+        opacity=0.6
+    ))
+
+    fig.add_trace(go.Scatter(
+        x=data,
+        y=[-0.005] * len(data),
+        mode='markers',
+        marker=dict(symbol='line-ns-open', size=6, color='black', opacity=0.3),
+        name='Rug',
+        showlegend=False
+    ))
+
+    fig.update_layout(
+        title=f'KDE + Rug Plot of {vari} ({playtype} Plays)',
+        xaxis_title=vari,
+        yaxis_title='Density',
+        yaxis_range=[-0.01, max(y_vals) * 1.1],
+        height=500
+    )
+
+    return fig
+
+@my_app.callback(
+    Output('3dgraph', 'figure'),
+    Input('3dvariable', 'value')
+)
+def s3dplotgraphing(zvar, tab):
+    if tab != 'numerical' or not zvar:
+        raise dash.exceptions.PreventUpdate
+
+    p3d = shared_df[['yrdline100', 'qtr', zvar]].dropna()
+    p3d = p3d[p3d['qtr'].isin([1, 2, 3, 4])]
+    p3d = p3d[p3d['yrdline100'] <= 100]
+
+    p3d['yrdline100'] = pd.cut(p3d['yrdline100'], bins=np.arange(0, 101, 5), labels=np.arange(2.5, 100, 5))
+    p3d['yrdline100'] = pd.to_numeric(p3d['yrdline100'], errors='coerce')
+
+    grid = p3d.pivot_table(values=zvar, index='qtr', columns='yrdline100', aggfunc='mean')
+    X, Y = np.meshgrid(grid.columns, grid.index)
+    Z = grid.values
+
+    fig = go.Figure(data=[go.Surface(
+        z=Z, x=X, y=Y,
+        colorscale='coolwarm',
+        showscale=True,
+        contours={"z": {"show": True, "usecolormap": True, "project_z": True}}
+    )])
+
+    fig.update_layout(
+        title=f"3D Surface Plot of {zvar} by Field Position and Quarter",
+        scene=dict(
+            xaxis_title='Distance to Opponent End Zone (yrdline100)',
+            yaxis_title='Quarter',
+            zaxis_title=zvar
+        ),
+        height=700
+    )
+
+    return fig
+
+@my_app.callback(
+    Output('clustermapgraph', 'figure'),
+    Input('clustermapvariable', 'value')
+)
+def clustermapgraphing(vari):
+
+    corr = shared_df[vari].dropna()
+    corr_matrix = corr.corr()
+
+    linkage_matrix = linkage(corr_matrix, method='average')
+    ordered_indices = leaves_list(linkage_matrix)
+    ordered_vars = corr_matrix.columns[ordered_indices]
+
+    clustered_corr = corr_matrix.loc[ordered_vars, ordered_vars]
+
+    fig = px.imshow(
+        clustered_corr,
+        text_auto=True,
+        color_continuous_scale='RdBu_r',
+        zmin=-1,
+        zmax=1,
+        title='Clustered Correlation Heatmap',
+        labels=dict(color='Correlation'),
+        aspect='auto'
+    )
+    fig.update_layout(margin=dict(l=40, r=40, t=60, b=40))
+    return fig
+@my_app.callback(
+    Output('stripplotgraph', 'figure'),
+    [Input('stripplotx', 'value'),
+     Input('stripploty', 'value')]
+)
+def stripplotgraphing(x_var, y_var):
+
+    strip= shared_df[[x_var, y_var]].dropna()
+
+    fig = px.strip(
+        strip,
+        x=x_var,
+        y=y_var,
+        title=f'Strip Plot of {y_var} by {x_var}',
+        stripmode='overlay'
+    )
+
+    fig.update_traces(jitter=0.35, opacity=0.3, marker=dict(color='blue'))
+    fig.update_layout(
+        xaxis_title=x_var,
+        yaxis_title=y_var,
+        height=500
+    )
+    return fig
+
+categoricallayout = html.Div([
+    html.H3("Categorical Feature Plots"),
+
+    html.H5("Select a Graph:"),
+    dcc.Dropdown(
+        id='categoricalgraph',
+        options=[
+            {'label': 'Bar chart-Avg Yards on 1st Down by Playtype', 'value': 'firstdownavgyards'},
+            {'label': 'Bar chart-Win Probability based on 4th and Short Conversion', 'value': 'fourthandshort'},
+            {'label': 'Bar chart-WP Change in Goal-to-Go (TD vs FG)', 'value': 'goaltogowp'},
+            {'label': 'Count plot-Play Type Count by Year', 'value': 'playtypecount'},
+            {'label': 'Pie chart- Drive Scoring Rate', 'value': 'scoring'},
+            {'label': 'Boxen Plot: Distribution by Play Type', 'value': 'boxenplot'},
+            {'label': 'Violin Plot by Down', 'value': 'violinplot'},
+            {'label': 'Swarm Plot', 'value': 'swarmplot'},
+
+        ],
+        placeholder='Choose a graph to display'
+    ),
+
+    html.Div(id='categoricalgraphlayout', style={'marginTop': '20px'})
+])
+
+
+@my_app.callback(
+    Output('categoricalgraphlayout', 'children'),
+    Input('categoricalgraph', 'value')
+)
+def showcategoricalgraph(graphchoice):
+    if graphchoice == 'firstdownavgyards':
+        years = sorted(shared_df['Season'].dropna().unique())
+        season_options = [{'label': 'Average of All Seasons', 'value': 'avg'}] + \
+                         [{'label': str(year), 'value': str(year)} for year in years]
+
+        return html.Div([
+            html.H5("Select Season or Average:"),
+            dcc.RadioItems(
+                id='firstdownyear',
+                options=season_options,
+                value='avg',
+                labelStyle={'display': 'block'}
+            ),
+
+            html.H5("Select Dependent Variable:"),
+            dcc.Dropdown(
+                id='firstdowndependent',
+                options=[
+                    {'label': 'Expected Points Added (EPA)', 'value': 'EPA'},
+                    {'label': 'Yards Gained', 'value': 'Yards.Gained'}
+                ],
+                value='Yards.Gained',
+                placeholder='Select metric to compare'
+            ),
+
+            dcc.Graph(id='firstdownavggraph')
+        ])
+    elif graphchoice == 'fourthandshort':
+        return html.Div([
+            html.H5("Select Max Yards To Go (4th Down Short):"),
+            dcc.Slider(
+                id='yards',
+                min=1,
+                max=5,
+                step=1,
+                value=3,
+                marks={i: str(i) for i in range(1, 6)},
+                tooltip={'placement': 'bottom'}
+            ),
+            dcc.Graph(id='fourthconversion')
+        ])
+    elif graphchoice == 'goaltogowp':
+        return html.Div([
+            html.H5("Select Team Perspective:"),
+            dcc.RadioItems(
+                id='goalwpteam',
+                options=[
+                    {'label': 'Offensive Team', 'value': 'offense'},
+                    {'label': 'Defensive Team', 'value': 'defense'}
+                ],
+                value='offense',
+                labelStyle={'display': 'inline-block', 'marginRight': '20px'}
+            ),
+            dcc.Graph(id='goaltogowpgraph', style={'marginTop': '20px'})
+        ])
+    elif graphchoice == 'playtypecount':
+        years = sorted(shared_df['Season'].dropna().unique())
+        dropdown_options = [{'label': 'Average Across All Years', 'value': 'avg'}] + \
+                           [{'label': str(year), 'value': str(year)} for year in years]
+
+        return html.Div([
+            html.H5("Select Year or Average:"),
+            dcc.RadioItems(
+                id='playtype_count_year',
+                options=dropdown_options,
+                value='avg',
+                labelStyle={'display': 'block'}
+            ),
+            dcc.Graph(id='playtype_count_graph', style={'marginTop': '20px'})
+        ])
+    elif graphchoice == 'scoring':
+        teams = sorted(shared_df['posteam'].dropna().unique())
+        teams = [{'label': 'Average of All Teams', 'value': 'avg'}] + \
+                       [{'label': team, 'value': team} for team in teams]
+
+        return html.Div([
+            html.H5("Select Team or Average:"),
+            dcc.Dropdown(
+                id='scoringteam',
+                options=teams,
+                value='avg',
+                placeholder='Choose a team or average'
+            ),
+            dcc.Graph(id='scoringgraph', style={'marginTop': '20px'})
+        ])
+    elif graphchoice == 'boxenplot':
+        numericcols = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select Dependent Variable:"),
+            dcc.Dropdown(
+                id='boxenvariable',
+                options=[{'label': col, 'value': col} for col in numericcols],
+                value='EPA',
+                placeholder='Choose a variable to plot'
+            ),
+            dcc.Graph(id='boxengraph', style={'marginTop': '20px'})
+        ])
+    elif graphchoice == 'violinplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        return html.Div([
+            html.H5("Select Dependent Variable (Y-Axis):"),
+            dcc.Dropdown(
+                id='violinvariable',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value='Yards.Gained',
+                placeholder='Choose a numeric column'
+            ),
+            dcc.Graph(id='violingraph', style={'marginTop': '20px'})
+        ])
+    elif graphchoice == 'swarmplot':
+        numericcolumns = shared_df.select_dtypes(include='number').columns
+        categoricalcolumns = shared_df.select_dtypes(exclude='number').columns
+        all_columns = sorted(set(numericcolumns).union(categoricalcolumns))
+
+        return html.Div([
+            html.H5("Select Independent Variable:"),
+            dcc.Dropdown(
+                id='swarmx',
+                options=[{'label': col, 'value': col} for col in all_columns],
+                value='down',
+                placeholder='Choose a categorical variable'
+            ),
+            html.H5("Select Dependent Variable:"),
+            dcc.Dropdown(
+                id='swarmy',
+                options=[{'label': col, 'value': col} for col in numericcolumns],
+                value='WPA',
+                placeholder='Choose a numeric variable'
+            ),
+            dcc.Graph(id='swarmplotgraph', style={'marginTop': '20px'})
+        ])
+
+
+@my_app.callback(
+    Output('firstdownavggraph', 'figure'),
+    [Input('firstdownyear', 'value'),
+     Input('firstdowndependent', 'value')]
+)
+def firstplot(year, metric):
+    first = shared_df[shared_df['down'] == 1].dropna(subset=['PlayType', metric])
+    first = first[first['PlayType'].isin(['Run', 'Pass'])]
+
+    if year != 'avg':
+        first = first[first['Season'] == int(year)]
+
+    firststat = first.groupby('PlayType')[metric].mean().reset_index()
+
+    fig = px.bar(
+        firststat,
+        x='PlayType',
+        y=metric,
+        color='PlayType',
+        text_auto='.2f',
+        title=f"Avg {metric} on 1st Down ({'All Seasons' if year == 'avg' else year})"
+    )
+    fig.update_layout(
+        xaxis_title='Play Type',
+        yaxis_title=f'Mean {metric}',
+        showlegend=False
+    )
+    return fig
+
+@my_app.callback(
+    Output('fourthconversion', 'figure'),
+    Input('yards', 'value')
+)
+def fourthchart(yardage):
+    forth = shared_df[(shared_df['down'] == 4) &
+                            (shared_df['ydstogo'] <= yardage) &
+                            (shared_df['PlayType'].isin(['Run', 'Pass']))].copy()
+
+    forth['Converted'] = forth['Yards.Gained'] >= forth['ydstogo']
+
+    def get_team_wp_change(row):
+        if row['posteam'] == row['HomeTeam']:
+            return row['Home_WP_post'] - row['Home_WP_pre']
+        else:
+            return row['Away_WP_post'] - row['Away_WP_pre']
+
+    forth['WinProbChange'] = forth.apply(get_team_wp_change, axis=1)
+
+    result = forth.groupby('Converted')['WinProbChange'].mean().reset_index()
+    result['Converted'] = result['Converted'].replace({True: 'Successful Conversion', False: 'Failed Conversion'})
+
+    fig = px.bar(
+        result,
+        x='Converted',
+        y='WinProbChange',
+        color='Converted',
+        title=f"Impact of 4th-and-Short Conversion (≤ {yardage} Yards) on Win Probability",
+        text_auto='.2%',
+    )
+    fig.update_layout(
+        yaxis_title='Avg Win Probability Change',
+        xaxis_title='Conversion Outcome',
+        showlegend=False
+    )
+
+    return fig
+
+@my_app.callback(
+    Output('goaltogowpgraph', 'figure'),
+    Input('goalwpteam', 'value')
+)
+def goaltogowpgraphing(sideofball):
+    goal = shared_df[shared_df['GoalToGo'] == 1].copy()
+
+    goal['WinProbChange'] = goal.apply(
+        lambda row: row['Home_WP_post'] - row['Home_WP_pre']
+        if row['posteam'] == row['HomeTeam']
+        else row['Away_WP_post'] - row['Away_WP_pre'], axis=1
+    )
+
+    if sideofball == 'defense':
+        goal['WinProbChange'] *= -1
+
+    wp_td = goal[goal['Touchdown'] == 1]['WinProbChange'].mean()
+    wp_fg = goal[
+        (goal['PlayType'] == 'Field Goal') & (goal['FieldGoalResult'] == 'Good')
+    ]['WinProbChange'].mean()
+
+    wp_stats = pd.DataFrame({
+        'Result': ['Touchdown', 'Field Goal'],
+        'WinProbChange': [wp_td, wp_fg]
+    })
+
+    fig = px.bar(
+        wp_stats,
+        x='Result',
+        y='WinProbChange',
+        color='Result',
+        color_discrete_sequence=['#1f77b4', '#ff7f0e'],
+        title='Average WP Change: Touchdown vs Field Goal (Goal-to-Go)'
+    )
+
+    fig.update_layout(
+        yaxis_title='Avg Win Probability Change',
+        xaxis_title='Result',
+        height=500
+    )
+
+    return fig
+
+@my_app.callback(
+    Output('playtype_count_graph', 'figure'),
+    Input('playtype_count_year', 'value')
+)
+def playtypecountgraphing(yearchoice):
+    pt = shared_df[['PlayType', 'Season']].dropna(subset=['PlayType'])
+
+    if yearchoice != 'avg':
+        pt = pt[pt['Season'] == int(yearchoice)]
+        title = f'Play Type Count - Season {yearchoice}'
+    else:
+        title = 'Average Play Type Count Across All Seasons'
+
+    count = pt['PlayType'].value_counts().reset_index()
+    count.columns = ['PlayType', 'Count']
+
+    fig = px.bar(
+        count,
+        x='PlayType',
+        y='Count',
+        title=title,
+        text_auto=True
+    )
+    fig.update_layout(
+        xaxis_title='Play Type',
+        yaxis_title='Count',
+        xaxis_tickangle=-45,
+        height=500
+    )
+
+    return fig
+
+@my_app.callback(
+    Output('scoringgraph', 'figure'),
+    Input('scoringteam', 'value')
+)
+def scoringpiegraphing(team):
+    scorepie = shared_df.copy()
+
+    if team != 'avg':
+        scorepie = scorepie[scorepie['posteam'] == team]
+        title = f'Percentage of Drives That Scored - {team}'
+    else:
+        title = 'Percentage of Drives That Scored (All Teams)'
+
+    scorepie['Scored'] = (scorepie['Touchdown'] == 1) | \
+                            (scorepie['FieldGoalResult'].isin(['Good']))
+
+    scoringdrive = scorepie.groupby(['GameID', 'Drive'])['Scored'].max().reset_index()
+    scoringsummary = scoringdrive['Scored'].value_counts().sort_index()
+    labels = ['No Points', 'Scored']
+    values = [scoringsummary.get(False, 0), scoringsummary.get(True, 0)]
+
+    fig = px.pie(
+        names=labels,
+        values=values,
+        title=title,
+        hole=0.3
+    )
+    fig.update_traces(textinfo='percent+label')
+    fig.update_layout(height=500)
+
+    return fig
+
+@my_app.callback(
+    Output('boxengraph', 'figure'),
+    Input('boxenvariable', 'value')
+)
+def boxenplotgraphing(vari):
+    boxen = shared_df[shared_df['PlayType'].isin(['Run', 'Pass'])].dropna(subset=[vari])
+
+    fig = px.box(
+        boxen,
+        x='PlayType',
+        y=vari,
+        title=f'Distribution of {vari} by Play Type (Box Plot Approximation)',
+        color='PlayType'
+    )
+    fig.update_layout(
+        xaxis_title='Play Type',
+        yaxis_title=vari,
+        boxmode='group',
+        height=500
+    )
+
+    return fig
+
+@my_app.callback(
+    Output('violingraph', 'figure'),
+    Input('violinvariable', 'value')
+)
+def violinplotgraphing(vari):
+    violin = shared_df[['down', vari]].dropna()
+    violin = violin[violin['down'].isin([1, 2, 3, 4])]
+
+    fig = px.violin(
+        violin,
+        x='down',
+        y=vari,
+        box=True,
+        points=False,
+        color='down',
+        title=f'Distribution of {vari} by Down'
+    )
+    fig.update_layout(
+        xaxis_title='Down',
+        yaxis_title=vari,
+        height=500
+    )
+    return fig
+
+@my_app.callback(
+    Output('swarmplotgraph', 'figure'),
+    [Input('swarmx', 'value'),
+     Input('swarmy', 'value')]
+)
+def swarmplotgraphing(x_var, y_var):
+    swarm = shared_df[[x_var, y_var]].dropna()
+
+    if swarm.shape[0] > 3000:
+        swarm = swarm.sample(3000, random_state=42)
+
+    fig = px.strip(
+        swarm,
+        x=x_var,
+        y=y_var,
+        title=f'Swarm-Style Plot (Sampled 3000): {y_var} by {x_var}',
+        stripmode='overlay',
+    )
+    fig.update_traces(jitter=0.35, marker=dict(opacity=0.3, size=4))
+    fig.update_layout(
+        xaxis_title=x_var,
+        yaxis_title=y_var,
+        height=500
+    )
+    return fig
+
+statisticslayout = html.Div([
+    html.H3("Summary Statistics"),
+
+    html.H5("Select a Column:"),
+    dcc.Dropdown(
+        id='statisticscolumn',
+        options=[],
+        placeholder='Choose a column to summarize'
+    ),
+
+    html.Div(id='statisticsoutput', style={'marginTop': '20px'})
+])
+
+statscolumns = [
+    'ydstogo', 'Yards.Gained', 'AirYards', 'YardsAfterCatch',
+    'No_Score_Prob', 'Opp_Field_Goal_Prob', 'Opp_Safety_Prob', 'Opp_Touchdown_Prob',
+    'Field_Goal_Prob', 'Safety_Prob', 'Touchdown_Prob',
+    'ExpPts', 'EPA', 'airEPA', 'yacEPA',
+    'Home_WP_pre', 'Away_WP_pre', 'Home_WP_post', 'Away_WP_post',
+    'Win_Prob', 'WPA'
+]
+
+@my_app.callback(
+    Output('statisticscolumn', 'options'),
+    Input('nfltabs', 'value')
+)
+def update_statistics_dropdown(tab):
+    if tab != 'statistics':
+        raise dash.exceptions.PreventUpdate
+
+    valid_cols = [col for col in statscolumns if col in shared_df.columns]
+    return [{'label': col, 'value': col} for col in valid_cols]
+
+@my_app.callback(
+    Output('statisticsoutput', 'children'),
+    Input('statisticscolumn', 'value')
+)
+def statistics(col_name):
+
+    colinfo = shared_df[col_name].dropna()
+
+    if pd.api.types.is_numeric_dtype(colinfo):
+        stats = {
+            'Count': colinfo.count(),
+            'Mean': colinfo.mean(),
+            'Median': colinfo.median(),
+            'Std': colinfo.std(),
+            'Min': colinfo.min(),
+            'Max': colinfo.max(),
+            '25th Percentile': colinfo.quantile(0.25),
+            '75th Percentile': colinfo.quantile(0.75)
+        }
+    else:
+        stats = colinfo.value_counts().head(10).to_dict()
+
+    return html.Ul([html.Li(f"{k}: {v}") for k, v in stats.items()])
+
+
+
+@my_app.callback(
+    Output('layout', 'children'),
+    Input('nfltabs', 'value')
+)
+def tabselect(tab):
+    if tab == 'clean':
+        return cleaninglayout
+    elif tab == 'outlier':
+        return outlierlayout
+    elif tab == 'pca':
+        return pcalayout
+    elif tab == 'normality':
+        return normalitylayout
+    elif tab == 'transform':
+        return transformlayout
+    elif tab == 'loading':
+        return loadinglayout
+    elif tab == 'numerical':
+        return numericallayout
+    elif tab == 'categorical':
+        return categoricallayout
+    elif tab == 'statistics':
+        return statisticslayout
+    else:
+        return html.Div([
+        ])
+
+if __name__ == '__main__':
+    my_app.run_server(debug=True, host='0.0.0.0', port=8080)
